@@ -1,14 +1,13 @@
 use crate::{archive, download, progress::log, release::Build, source::Record};
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
-use serde_json::Value;
 use std::{fs, path::PathBuf, process::Stdio, time::Instant};
 use tokio::{process::Command, task::JoinHandle};
 
 pub struct Job {
     pub name: String,
     pub entry: Build,
-    pub previous: Option<(String, Record)>,
+    pub previous: Option<Record>,
 }
 
 impl Job {
@@ -20,10 +19,10 @@ impl Job {
         PathBuf::from("output").join(&self.name)
     }
 
-    fn archive(&self) -> PathBuf {
+    fn archive(&self, source: &Record) -> PathBuf {
         PathBuf::from("artifacts")
             .join(&self.name)
-            .join(self.entry.zip_name(&self.name))
+            .join(&source.archive)
     }
 }
 
@@ -57,7 +56,6 @@ pub struct Prepared {
     job: Job,
     extract: bool,
     source: Record,
-    manifest: Value,
     started: Instant,
 }
 
@@ -65,8 +63,6 @@ async fn prepare(job: Job, client: Client) -> Result<Prepared> {
     let started = Instant::now();
     log(&job.name, "prepare", "started");
 
-    let archive = job.archive();
-    fs::create_dir_all(archive.parent().unwrap())?;
     let resolved = download::resolve(&client, &job.entry, &job.name).await?;
     let cache = job.cache();
     let mut cache_downloaded = false;
@@ -83,25 +79,16 @@ async fn prepare(job: Job, client: Client) -> Result<Prepared> {
         download::cache(&client, &resolved, &cache).await?
     };
     let mut source = Record::new(job.entry.zip_name(&job.name), hashes)?;
-    let previous = archive.parent().unwrap().join("previous.zip");
     let mut reuse = false;
-    if let Some((url, record)) = &job.previous {
+    if let Some(record) = &job.previous {
         if record.fingerprint == source.fingerprint {
             log(
                 &job.name,
                 "prepare/source",
-                "source files unchanged; reusing previous payloads",
+                "source and format unchanged; keeping the existing archive URL",
             );
-            download::file(&client, url, &previous).await?;
-            reuse = archive::reusable(&previous, &job.name, &source.fingerprint);
-            if !reuse {
-                log(
-                    &job.name,
-                    "prepare/source",
-                    "previous archive metadata does not match; extracting source",
-                );
-                fs::remove_file(&previous)?;
-            }
+            source = record.clone();
+            reuse = true;
         } else {
             let added = source
                 .files
@@ -141,20 +128,30 @@ async fn prepare(job: Job, client: Client) -> Result<Prepared> {
         )?;
     }
 
+    if !reuse {
+        source.archive = format!(
+            "{}_f{}_{}.zip",
+            job.entry.zip_name(&job.name).trim_end_matches(".zip"),
+            crate::FORMAT_VERSION,
+            source.fingerprint,
+        );
+    }
+    source.revision = job.entry.revision;
+    source.nickname = job.entry.nickname.clone();
+
     log(&job.name, "prepare", "ready; awaiting finish stage");
 
     Ok(Prepared {
         job,
         extract: !reuse,
         source,
-        manifest: resolved.manifest,
         started,
     })
 }
 
 pub struct Completed {
     pub name: String,
-    pub archive: PathBuf,
+    pub archive: Option<PathBuf>,
     pub source: Record,
     pub started: Instant,
 }
@@ -165,7 +162,6 @@ impl Prepared {
             job,
             extract,
             source,
-            manifest,
             started,
         } = self;
         let name = job.name.clone();
@@ -209,35 +205,27 @@ impl Prepared {
         }
 
         tokio::task::spawn_blocking(move || -> Result<Completed> {
-            let archive = job.archive();
+            let archive = job.archive(&source);
             if extract {
                 let output = job.output();
                 archive::stamp(&output, &source.fingerprint)?;
                 fs::remove_dir_all(job.cache())?;
                 archive::create(&output, &archive)?;
                 fs::remove_dir_all(output)?;
-            } else {
-                log(
-                    &job.name,
-                    "finish",
-                    "updating revision metadata; copying compressed payloads",
-                );
-                archive::rebase(
-                    &archive.parent().unwrap().join("previous.zip"),
-                    &archive,
-                    &job.entry,
-                    &source,
-                    &manifest,
-                )?;
-                if job.cache().exists() {
-                    fs::remove_dir_all(job.cache())?;
-                }
             }
 
-            log(&job.name, "finish", "archive ready for upload");
+            log(
+                &job.name,
+                "finish",
+                if extract {
+                    "archive ready for upload"
+                } else {
+                    "existing archive reused; no transfer needed"
+                },
+            );
             Ok(Completed {
                 name: job.name,
-                archive,
+                archive: extract.then_some(archive),
                 source,
                 started,
             })

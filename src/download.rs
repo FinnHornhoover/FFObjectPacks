@@ -5,8 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{Client, Url};
-use scraper::{Html, Selector};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -161,28 +160,18 @@ pub async fn resolve(client: &Client, entry: &Build, build: &str) -> Result<Sour
             .context("Build has neither url nor api-url")?
             .trim_end_matches('/')
             .to_owned();
-        let text =
-            String::from_utf8(read(client, &format!("{base}/"), build, "prepare/source").await?)?;
-
-        let names = {
-            let html = Html::parse_document(&text);
-            let selector = Selector::parse("a[href]").unwrap();
-            let mut names: Vec<_> = html
-                .select(&selector)
-                .filter_map(|a| a.value().attr("href"))
-                .filter(|s| {
-                    !s.contains('/')
-                        && (s.to_ascii_lowercase().ends_with(".resourcefile")
-                            || s.to_ascii_lowercase().ends_with(".unity3d"))
-                })
-                .map(str::to_owned)
-                .collect();
-            names.sort();
-            names.dedup();
-            names
-        };
-        ensure!(!names.is_empty(), "No cache files listed at {base}");
-        (json!({ "asset_url": base, "bundles": names }), base)
+        let source_url = Url::parse(&base)?;
+        let source_build = source_url
+            .path_segments()
+            .and_then(Iterator::last)
+            .context("Cache URL has no build name")?;
+        let url = format!(
+            "https://raw.githubusercontent.com/OpenFusionProject/OpenFusionLauncher/main/resources/defaults/versions/{source_build}.json"
+        );
+        let mut version: Value =
+            serde_json::from_slice(&read(client, &url, build, "prepare/source").await?)?;
+        version["asset_url"] = base.clone().into();
+        (version, base)
     };
 
     let base = base.trim_end_matches('/');
@@ -222,7 +211,7 @@ pub async fn resolve(client: &Client, entry: &Build, build: &str) -> Result<Sour
         None
     };
 
-    let hashes = files
+    let hashes: Option<BTreeMap<String, String>> = files
         .keys()
         .map(|name| {
             let value = if main_name.as_ref() == Some(name) {
@@ -235,6 +224,11 @@ pub async fn resolve(client: &Client, entry: &Build, build: &str) -> Result<Sour
                 .then(|| (name.clone(), hash.to_ascii_lowercase()))
         })
         .collect();
+
+    ensure!(
+        entry.api_url.is_some() || hashes.is_some(),
+        "Launcher manifest has incomplete file hashes for {build}"
+    );
 
     Ok(Source {
         manifest: version,
@@ -317,18 +311,6 @@ async fn transfer(
         },
     )
     .await
-}
-
-pub async fn file(client: &Client, url: &str, path: &Path) -> Result<()> {
-    let progress = Arc::new(Mutex::new(Transfer {
-        progress: Progress::for_path(path.parent().unwrap(), "prepare/archive", 1, "files"),
-        done: 0,
-        bytes: 0,
-    }));
-
-    transfer(client, url, path, &progress).await?;
-    progress.lock().unwrap().progress.finish();
-    Ok(())
 }
 
 pub async fn cache(

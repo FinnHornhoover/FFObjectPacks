@@ -7,6 +7,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 const INFO_REPOSITORY: &str = "FinnHornhoover/FFInfoPacks";
@@ -86,17 +88,30 @@ fn assets(release: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn matches(release: &Value, names: &BTreeMap<String, String>) -> bool {
-    release["draft"] == false
-        && release["body"]
-            .as_str()
-            .unwrap_or("")
-            .lines()
-            .any(|line| line == format!("Object pack format: {}", crate::FORMAT_VERSION))
-        && assets(release)
-            .keys()
-            .filter(|name| name.ends_with(".zip") && !fixed_zip(name))
-            .eq(names.keys())
+async fn matches(
+    client: &reqwest::Client,
+    release: &Value,
+    names: &BTreeMap<String, String>,
+) -> Result<bool> {
+    if release["draft"] != false {
+        return Ok(false);
+    }
+    let released = assets(release);
+    let Some(url) = released.get("sources.json") else {
+        return Ok(false);
+    };
+    let index: Index = serde_json::from_value(download::json(client, url).await?)?;
+    Ok(index.format_version == crate::FORMAT_VERSION
+        && index.builds.len() == names.len()
+        && index.builds.iter().all(|(build, record)| {
+            let entry = Build {
+                revision: record.revision,
+                nickname: record.nickname.clone(),
+                url: None,
+                api_url: None,
+            };
+            !record.url.is_empty() && names.contains_key(&entry.zip_name(build))
+        }))
 }
 
 fn fixed_zip(name: &str) -> bool {
@@ -147,19 +162,21 @@ pub async fn run() -> Result<()> {
         "FFInfoPacks {tag} has no nonfixed build ZIPs"
     );
 
+    let client = download::client()?;
     let existing = api(&format!("repos/{repository}/releases/tags/{tag}"), true)?;
-    if let Some(release) = existing.as_ref().filter(|release| matches(release, &names)) {
-        remove_fixed(&repository, tag, release)?;
-
-        log(
-            tag,
-            "release",
-            format!(
-                "already matches FFInfoPacks and format {}; skipping builds",
-                crate::FORMAT_VERSION
-            ),
-        );
-        return Ok(());
+    if let Some(release) = &existing {
+        if matches(&client, release, &names).await? {
+            remove_fixed(&repository, tag, release)?;
+            log(
+                tag,
+                "release",
+                format!(
+                    "already matches FFInfoPacks and format {}; skipping builds",
+                    crate::FORMAT_VERSION
+                ),
+            );
+            return Ok(());
+        }
     }
 
     let config = gh(&[
@@ -190,7 +207,7 @@ pub async fn run() -> Result<()> {
     }
 
     let notes = format!(
-        "3D assets for [FFInfoPacks {tag}]({}).\n\nObject pack format: {}\n\nFixed InfoPacks builds use the corresponding nonfixed object pack.",
+        "3D assets for [FFInfoPacks {tag}]({}).\n\nObject pack format: {}\n\nFixed InfoPacks builds use the corresponding nonfixed object pack. See sources.json for every build’s archive URL; unchanged archives stay in their original release.",
         info["html_url"].as_str().unwrap_or(""),
         crate::FORMAT_VERSION
     );
@@ -214,21 +231,31 @@ pub async fn run() -> Result<()> {
         ])?;
     }
 
-    let client = download::client()?;
-    let released = api(&format!("repos/{repository}/releases/latest"), true)?
-        .filter(|r| {
-            r["body"]
-                .as_str()
-                .unwrap_or("")
-                .lines()
-                .any(|line| line == format!("Object pack format: {}", crate::FORMAT_VERSION))
-        })
-        .map(|r| assets(&r))
-        .unwrap_or_default();
-    let previous = if let Some(url) = released.get("sources.json") {
+    let released = api(&format!("repos/{repository}/releases/latest"), true)?;
+    let released_assets = released.as_ref().map(assets).unwrap_or_default();
+    let previous = if let Some(url) = released_assets.get("sources.json") {
         let index: Index = serde_json::from_value(download::json(&client, url).await?)?;
         if index.format_version == crate::FORMAT_VERSION {
-            index.builds
+            index
+                .builds
+                .into_iter()
+                .filter_map(|(name, mut record)| {
+                    // Older catalogs only named an asset in their own release.
+                    if record.url.is_empty() {
+                        record.url = released_assets.get(&record.archive)?.clone();
+                        let asset = released.as_ref()?["assets"]
+                            .as_array()?
+                            .iter()
+                            .find(|asset| asset["name"] == record.archive)?;
+                        record.bytes = asset["size"].as_u64()?;
+                        record.sha256 = asset["digest"]
+                            .as_str()
+                            .and_then(|digest| digest.strip_prefix("sha256:"))
+                            .map(str::to_owned);
+                    }
+                    Some((name, record))
+                })
+                .collect()
         } else {
             BTreeMap::new()
         }
@@ -250,11 +277,7 @@ pub async fn run() -> Result<()> {
     );
 
     let mut jobs = builds.into_iter().map(|(name, entry)| {
-        let previous = previous.get(&name).and_then(|record| {
-            released
-                .get(&record.archive)
-                .map(|url| (url.clone(), record.clone()))
-        });
+        let previous = previous.get(&name).cloned();
         Job {
             name,
             entry,
@@ -271,31 +294,46 @@ pub async fn run() -> Result<()> {
             .next()
             .map(|job| Preparation::start(job, client.clone()));
 
-        let completed = prepared.finish().await?;
+        let mut completed = prepared.finish().await?;
 
-        log(
-            &completed.name,
-            "upload",
-            format!(
-                "started; {}",
-                completed.archive.file_name().unwrap().to_string_lossy()
-            ),
-        );
-        gh(&[
-            "release",
-            "upload",
-            tag,
-            "--repo",
-            &repository,
-            "--clobber",
-            &completed.archive.to_string_lossy(),
-        ])
-        .with_context(|| format!("[{}] [upload] failed", completed.name))?;
-        log(&completed.name, "upload", "complete");
+        if let Some(archive) = &completed.archive {
+            log(
+                &completed.name,
+                "upload",
+                format!("started; {}", completed.source.archive),
+            );
+            gh(&[
+                "release",
+                "upload",
+                tag,
+                "--repo",
+                &repository,
+                "--clobber",
+                &archive.to_string_lossy(),
+            ])
+            .with_context(|| format!("[{}] [upload] failed", completed.name))?;
+            let mut file = fs::File::open(archive)?;
+            let mut digest = Sha256::new();
+            let mut buffer = vec![0; 128 * 1024];
+            loop {
+                let size = file.read(&mut buffer)?;
+                if size == 0 {
+                    break;
+                }
+                digest.update(&buffer[..size]);
+            }
+            completed.source.sha256 = Some(hex::encode(digest.finalize()));
+            completed.source.bytes = file.metadata()?.len();
+            completed.source.url = format!(
+                "https://github.com/{repository}/releases/download/{tag}/{}",
+                completed.source.archive,
+            );
+            log(&completed.name, "upload", "complete");
+            fs::remove_dir_all(archive.parent().unwrap())?;
+        }
         sources
             .builds
             .insert(completed.name.clone(), completed.source);
-        fs::remove_dir_all(completed.archive.parent().unwrap())?;
         log(
             &completed.name,
             "build",
@@ -307,6 +345,7 @@ pub async fn run() -> Result<()> {
     }
 
     let index = Path::new("artifacts/sources.json");
+    fs::create_dir_all(index.parent().unwrap())?;
     fs::write(index, serde_json::to_vec_pretty(&sources)?)?;
     log(tag, "release/sources", "uploading source fingerprints");
     gh(&[
@@ -323,6 +362,19 @@ pub async fn run() -> Result<()> {
     if let Some(existing) = existing {
         remove_fixed(&repository, tag, &existing)?;
     }
+
+    let links = sources
+        .builds
+        .iter()
+        .map(|(build, record)| {
+            format!(
+                "- `{build}` r{}: [{}]({})",
+                record.revision, record.archive, record.url
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let notes = format!("{notes}\n\n{links}");
 
     log(tag, "release", "publishing");
     gh(&[
