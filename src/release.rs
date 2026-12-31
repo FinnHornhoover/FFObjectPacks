@@ -88,30 +88,17 @@ fn assets(release: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-async fn matches(
-    client: &reqwest::Client,
-    release: &Value,
-    names: &BTreeMap<String, String>,
-) -> Result<bool> {
-    if release["draft"] != false {
-        return Ok(false);
-    }
-    let released = assets(release);
-    let Some(url) = released.get("sources.json") else {
-        return Ok(false);
-    };
-    let index: Index = serde_json::from_value(download::json(client, url).await?)?;
-    Ok(index.format_version == crate::FORMAT_VERSION
-        && index.builds.len() == names.len()
-        && index.builds.iter().all(|(build, record)| {
-            let entry = Build {
-                revision: record.revision,
-                nickname: record.nickname.clone(),
-                url: None,
-                api_url: None,
-            };
-            !record.url.is_empty() && names.contains_key(&entry.zip_name(build))
-        }))
+fn matches(release: &Value, names: &BTreeMap<String, String>) -> bool {
+    release["draft"] == false
+        && release["body"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .any(|line| line == format!("Object pack format: {}", crate::FORMAT_VERSION))
+        && assets(release)
+            .keys()
+            .filter(|name| name.ends_with(".zip") && !fixed_zip(name))
+            .eq(names.keys())
 }
 
 fn fixed_zip(name: &str) -> bool {
@@ -165,7 +152,7 @@ pub async fn run() -> Result<()> {
     let client = download::client()?;
     let existing = api(&format!("repos/{repository}/releases/tags/{tag}"), true)?;
     if let Some(release) = &existing {
-        if matches(&client, release, &names).await? {
+        if matches(release, &names) {
             remove_fixed(&repository, tag, release)?;
             log(
                 tag,
@@ -207,7 +194,7 @@ pub async fn run() -> Result<()> {
     }
 
     let notes = format!(
-        "3D assets for [FFInfoPacks {tag}]({}).\n\nObject pack format: {}\n\nFixed InfoPacks builds use the corresponding nonfixed object pack. See sources.json for every build’s archive URL; unchanged archives stay in their original release.",
+        "3D assets for [FFInfoPacks {tag}]({}).\n\nObject pack format: {}\n\nEvery nonfixed FFInfoPacks ZIP has a matching ObjectPacks ZIP in this release. Fixed builds use the corresponding nonfixed object pack.",
         info["html_url"].as_str().unwrap_or(""),
         crate::FORMAT_VERSION
     );
@@ -240,19 +227,7 @@ pub async fn run() -> Result<()> {
                 .builds
                 .into_iter()
                 .filter_map(|(name, mut record)| {
-                    // Older catalogs only named an asset in their own release.
-                    if record.url.is_empty() {
-                        record.url = released_assets.get(&record.archive)?.clone();
-                        let asset = released.as_ref()?["assets"]
-                            .as_array()?
-                            .iter()
-                            .find(|asset| asset["name"] == record.archive)?;
-                        record.bytes = asset["size"].as_u64()?;
-                        record.sha256 = asset["digest"]
-                            .as_str()
-                            .and_then(|digest| digest.strip_prefix("sha256:"))
-                            .map(str::to_owned);
-                    }
+                    record.url = released_assets.get(&record.archive)?.clone();
                     Some((name, record))
                 })
                 .collect()
@@ -296,41 +271,40 @@ pub async fn run() -> Result<()> {
 
         let mut completed = prepared.finish().await?;
 
-        if let Some(archive) = &completed.archive {
-            log(
-                &completed.name,
-                "upload",
-                format!("started; {}", completed.source.archive),
-            );
-            gh(&[
-                "release",
-                "upload",
-                tag,
-                "--repo",
-                &repository,
-                "--clobber",
-                &archive.to_string_lossy(),
-            ])
-            .with_context(|| format!("[{}] [upload] failed", completed.name))?;
-            let mut file = fs::File::open(archive)?;
-            let mut digest = Sha256::new();
-            let mut buffer = vec![0; 128 * 1024];
-            loop {
-                let size = file.read(&mut buffer)?;
-                if size == 0 {
-                    break;
-                }
-                digest.update(&buffer[..size]);
+        let archive = &completed.archive;
+        log(
+            &completed.name,
+            "upload",
+            format!("started; {}", completed.source.archive),
+        );
+        gh(&[
+            "release",
+            "upload",
+            tag,
+            "--repo",
+            &repository,
+            "--clobber",
+            &archive.to_string_lossy(),
+        ])
+        .with_context(|| format!("[{}] [upload] failed", completed.name))?;
+        let mut file = fs::File::open(archive)?;
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            let size = file.read(&mut buffer)?;
+            if size == 0 {
+                break;
             }
-            completed.source.sha256 = Some(hex::encode(digest.finalize()));
-            completed.source.bytes = file.metadata()?.len();
-            completed.source.url = format!(
-                "https://github.com/{repository}/releases/download/{tag}/{}",
-                completed.source.archive,
-            );
-            log(&completed.name, "upload", "complete");
-            fs::remove_dir_all(archive.parent().unwrap())?;
+            digest.update(&buffer[..size]);
         }
+        completed.source.sha256 = Some(hex::encode(digest.finalize()));
+        completed.source.bytes = file.metadata()?.len();
+        completed.source.url = format!(
+            "https://github.com/{repository}/releases/download/{tag}/{}",
+            completed.source.archive,
+        );
+        log(&completed.name, "upload", "complete");
+        fs::remove_dir_all(archive.parent().unwrap())?;
         sources
             .builds
             .insert(completed.name.clone(), completed.source);
@@ -362,19 +336,6 @@ pub async fn run() -> Result<()> {
     if let Some(existing) = existing {
         remove_fixed(&repository, tag, &existing)?;
     }
-
-    let links = sources
-        .builds
-        .iter()
-        .map(|(build, record)| {
-            format!(
-                "- `{build}` r{}: [{}]({})",
-                record.revision, record.archive, record.url
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let notes = format!("{notes}\n\n{links}");
 
     log(tag, "release", "publishing");
     gh(&[

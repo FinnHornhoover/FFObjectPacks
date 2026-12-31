@@ -1,6 +1,7 @@
 use crate::{archive, download, progress::log, release::Build, source::Record};
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
+use serde_json::Value;
 use std::{fs, path::PathBuf, process::Stdio, time::Instant};
 use tokio::{process::Command, task::JoinHandle};
 
@@ -19,10 +20,10 @@ impl Job {
         PathBuf::from("output").join(&self.name)
     }
 
-    fn archive(&self, source: &Record) -> PathBuf {
+    fn archive(&self) -> PathBuf {
         PathBuf::from("artifacts")
             .join(&self.name)
-            .join(&source.archive)
+            .join(self.entry.zip_name(&self.name))
     }
 }
 
@@ -56,6 +57,7 @@ pub struct Prepared {
     job: Job,
     extract: bool,
     source: Record,
+    manifest: Value,
     started: Instant,
 }
 
@@ -85,9 +87,10 @@ async fn prepare(job: Job, client: Client) -> Result<Prepared> {
             log(
                 &job.name,
                 "prepare/source",
-                "source and format unchanged; keeping the existing archive URL",
+                "source and format unchanged; copying the previous ZIP for this release",
             );
-            source = record.clone();
+            let previous = job.archive().parent().unwrap().join("previous.zip");
+            download::file(&client, &record.url, &previous).await?;
             reuse = true;
         } else {
             let added = source
@@ -128,14 +131,6 @@ async fn prepare(job: Job, client: Client) -> Result<Prepared> {
         )?;
     }
 
-    if !reuse {
-        source.archive = format!(
-            "{}_f{}_{}.zip",
-            job.entry.zip_name(&job.name).trim_end_matches(".zip"),
-            crate::FORMAT_VERSION,
-            source.fingerprint,
-        );
-    }
     source.revision = job.entry.revision;
     source.nickname = job.entry.nickname.clone();
 
@@ -145,13 +140,14 @@ async fn prepare(job: Job, client: Client) -> Result<Prepared> {
         job,
         extract: !reuse,
         source,
+        manifest: resolved.manifest,
         started,
     })
 }
 
 pub struct Completed {
     pub name: String,
-    pub archive: Option<PathBuf>,
+    pub archive: PathBuf,
     pub source: Record,
     pub started: Instant,
 }
@@ -162,6 +158,7 @@ impl Prepared {
             job,
             extract,
             source,
+            manifest,
             started,
         } = self;
         let name = job.name.clone();
@@ -205,27 +202,31 @@ impl Prepared {
         }
 
         tokio::task::spawn_blocking(move || -> Result<Completed> {
-            let archive = job.archive(&source);
+            let archive = job.archive();
             if extract {
                 let output = job.output();
                 archive::stamp(&output, &source.fingerprint)?;
                 fs::remove_dir_all(job.cache())?;
                 archive::create(&output, &archive)?;
                 fs::remove_dir_all(output)?;
+            } else {
+                archive::rebase(
+                    &archive.parent().unwrap().join("previous.zip"),
+                    &archive,
+                    &job.name,
+                    &job.entry,
+                    &source,
+                    &manifest,
+                )?;
+                if job.cache().exists() {
+                    fs::remove_dir_all(job.cache())?;
+                }
             }
 
-            log(
-                &job.name,
-                "finish",
-                if extract {
-                    "archive ready for upload"
-                } else {
-                    "existing archive reused; no transfer needed"
-                },
-            );
+            log(&job.name, "finish", "archive ready for upload");
             Ok(Completed {
                 name: job.name,
-                archive: extract.then_some(archive),
+                archive,
                 source,
                 started,
             })

@@ -313,6 +313,17 @@ async fn transfer(
     .await
 }
 
+pub async fn file(client: &Client, url: &str, path: &Path) -> Result<()> {
+    let progress = Arc::new(Mutex::new(Transfer {
+        progress: Progress::for_path(path.parent().unwrap(), "prepare/archive", 1, "files"),
+        done: 0,
+        bytes: 0,
+    }));
+    transfer(client, url, path, &progress).await?;
+    progress.lock().unwrap().progress.finish();
+    Ok(())
+}
+
 pub async fn cache(
     client: &Client,
     source: &Source,

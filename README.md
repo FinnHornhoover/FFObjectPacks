@@ -15,11 +15,11 @@ Start with `manifest.json` and its `prefabs` index. Prefabs include source mater
 
 ## Releases
 
-FFInfoPacks publishes first, then triggers this repo. Run **Create Release with Artifacts** manually with no inputs to do the same. ObjectPacks discovers the latest InfoPacks release and config, matching its tag and recording each nonfixed revision in `sources.json`. An existing matching release skips unless `FORMAT_VERSION` changes. ObjectPacks never triggers InfoPacks.
+FFInfoPacks publishes first, then triggers this repo. Run **Create Release with Artifacts** manually with no inputs to do the same. ObjectPacks discovers the latest InfoPacks release and config, matching its tag and every nonfixed ZIP filename. An existing matching release skips unless `FORMAT_VERSION` changes. ObjectPacks never triggers InfoPacks.
 
 Each build scans and extracts in a fresh worker process, releasing its heap before packaging and upload. The next build's download is prefetched; scans do not overlap. Workers use up to four conversion threads and share conversions on disk. Decoded animation clips use a 256 MiB estimated LRU cache. Downloads use five connections with five attempts and exponential backoff. Every ZIP is self-contained. Logs identify the build, operation and worker PID; worker elapsed times restart per build.
 
-Releases include `sources.json` with each build’s current revision, source hashes, fingerprint and archive URL, size and digest. Unchanged sources and format keep the original archive URL: no cache download, ZIP download or re-upload. Beta hashes come from the launcher repository’s `main` manifests; Retrobution uses its launcher API. Increasing `FORMAT_VERSION` rebuilds every pack. Referenced older release assets must be retained.
+Every release uploads all nonfixed builds as `BUILD_rREVISION[_NICKNAME].zip`. `sources.json` records source fingerprints and archive details. Unchanged sources and format reuse the previous ZIP’s compressed payloads with current revision metadata, then upload the ZIP into the new release. Beta hashes come from the launcher repository’s `main` manifests; Retrobution uses its launcher API. Increasing `FORMAT_VERSION` rebuilds every pack.
 
 Fixed InfoPacks builds use the corresponding nonfixed object pack; no fixed ZIPs are published. Rerunning a release removes its old fixed ZIPs once the nonfixed packs are available.
 

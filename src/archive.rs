@@ -1,18 +1,80 @@
-use crate::progress::Progress;
-use anyhow::Result;
-use serde_json::Value;
+use crate::{progress::Progress, release::Build, source::Record};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub fn stamp(root: &Path, fingerprint: &str) -> Result<()> {
     let path = root.join("manifest.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
     manifest["source_fingerprint"] = fingerprint.into();
     fs::write(path, serde_json::to_vec(&manifest)?)?;
+    Ok(())
+}
+
+pub fn rebase(
+    previous: &Path,
+    target: &Path,
+    build: &str,
+    entry: &Build,
+    source: &Record,
+    version: &Value,
+) -> Result<()> {
+    let mut previous = ZipArchive::new(fs::File::open(previous)?)?;
+    let mut manifest: Value = serde_json::from_reader(previous.by_name("manifest.json")?)?;
+    ensure!(
+        manifest["format_version"] == crate::FORMAT_VERSION
+            && manifest["build"] == build
+            && manifest["source_fingerprint"] == source.fingerprint,
+        "Previous ZIP does not match the build, source fingerprint and format"
+    );
+    manifest["revision"] = entry.revision.into();
+    manifest["nickname"] = json!(entry.nickname);
+    manifest["cache_uuid"] = version["uuid"].clone();
+    let mut replacements = BTreeMap::from([
+        ("manifest.json", serde_json::to_vec(&manifest)?),
+        (
+            "metadata/cache-manifest.json",
+            serde_json::to_vec_pretty(version)?,
+        ),
+        (
+            "metadata/cache-files.json",
+            serde_json::to_vec_pretty(&source.files.keys().collect::<Vec<_>>())?,
+        ),
+    ]);
+    let mut archive = ZipWriter::new(fs::File::create(target)?);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(6))
+        .unix_permissions(0o644);
+    let mut progress = Progress::for_path(
+        target.parent().unwrap(),
+        "finish/reuse",
+        previous.len(),
+        "files",
+    );
+    for i in 0..previous.len() {
+        let file = previous.by_index(i)?;
+        let name = file.name()?.into_owned();
+        if let Some(data) = replacements.remove(name.as_str()) {
+            archive.start_file(name, options)?;
+            archive.write_all(&data)?;
+        } else {
+            archive.raw_copy_file(file)?;
+        }
+        progress.update(i + 1, "");
+    }
+    for (name, data) in replacements {
+        archive.start_file(name, options)?;
+        archive.write_all(&data)?;
+    }
+    archive.finish()?;
+    progress.finish();
     Ok(())
 }
 

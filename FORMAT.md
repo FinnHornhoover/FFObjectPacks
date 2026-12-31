@@ -125,8 +125,8 @@ Use `ActorWearSkinTable.skins` to identify garment renderers. Map each renderer'
 Release assets include `sources.json`: `format_version` and a `builds` map. Each build records:
 
 - `revision` and `nickname`: the current InfoPacks release’s labels.
-- `archive`, `url`, `bytes` and optional `sha256`: the original ZIP and its immutable location. Unchanged packs can point into older releases; keep those assets available. ZIP metadata retains its original extraction revision. New archive names include format and source fingerprint, so rebuilding a release cannot overwrite another format’s payload.
+- `archive`, `url`, `bytes` and optional `sha256`: the matching `BUILD_rREVISION[_NICKNAME].zip` uploaded in this release. Every nonfixed build has its own ZIP. ZIP metadata contains the current revision and nickname.
 - `files`: filename → lowercase SHA-256 of source bytes.
 - `fingerprint`: SHA-256 of compact JSON for the sorted file map. Filenames, additions and removals affect identity; URLs and InfoPacks revisions do not.
 
-Reuse requires the same fingerprint and `format_version`. Release-built ZIP manifests add `source_fingerprint`; local extractions may omit it. Older catalogs lack archive URLs and use ZIP assets in their own release.
+Reuse requires the same fingerprint and `format_version`. Release-built ZIP manifests add `source_fingerprint`; local extractions may omit it.
